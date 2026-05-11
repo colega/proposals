@@ -48,7 +48,7 @@ The five-argument form was designed for general regex-based label rewriting ([#9
 * **Asymmetric, only-RHS-rename-friendly.** Conventional patterns rewrite the right-hand side because the left-hand side carries the "subject" series; people who want to keep the right-hand side's label name end up using `label_replace` plus `without`/`on()` gymnastics. The current syntax forces the author to choose a side.
 * **Information loss is hidden.** `label_replace` writes a *new* label on the series. The original label is retained, and the new label may collide with an existing label on the same series, silently overwriting it. A dedicated rename operator can flag the conflict.
 
-The community has now raised the request three times across nine years ([#2204](https://github.com/prometheus/prometheus/issues/2204), [#3094](https://github.com/prometheus/prometheus/issues/3094), [#15146](https://github.com/prometheus/prometheus/issues/15146)). The 2024-12 Prometheus dev summit added the question to its agenda; the outcome was "the community would like to try this out", with this proposal as the follow-up.
+The community has raised the request three times across nine years ([#2204](https://github.com/prometheus/prometheus/issues/2204) in 2017, [#3094](https://github.com/prometheus/prometheus/issues/3094) in 2017, [#15146](https://github.com/prometheus/prometheus/issues/15146) in 2024). The Prometheus dev summit discussed the question in June 2025; [beorn7 summarised the outcome](https://github.com/prometheus/prometheus/issues/15146#issuecomment-3014215929) as "in general, the Prometheus community would like to try this out", with this proposal as the follow-up.
 
 ## Goals
 
@@ -66,7 +66,7 @@ Prometheus maintainers, PromQL clients (Grafana, parsers, linters, code generato
 ## Non-Goals
 
 * Renaming labels outside of a vector-matching binary operator. A general-purpose `label_rename` function or a `with (a as b)` expression is discussed under [Alternatives](#alternatives) and explicitly left for future work.
-* Joining on label *expressions* (e.g. `on (left.x = lower(right.y))`, `on (left.x == right.y or left.x == right.z)`) as suggested by @ringerc in [#15146](https://github.com/prometheus/prometheus/issues/15146#issuecomment-...). PromQL has no general scalar manipulation over label values; introducing it is a much larger change.
+* Joining on label *expressions* (e.g. `on (left.x = lower(right.y))`, `on (left.x == right.y or left.x == right.z)`) as suggested by [@ringerc in #15146](https://github.com/prometheus/prometheus/issues/15146#issuecomment-2458118035). PromQL has no general scalar manipulation over label values; introducing it is a much larger change.
 * Outer-join semantics (covered by [PROM-70](https://github.com/prometheus/proposals/blob/main/proposals/0070-binop-fill-modifier.md)). This proposal composes with `fill` modifiers but does not change their behaviour.
 * `ignoring` with renaming. `ignoring` lists labels to *exclude* from the join key; renaming an excluded label has no operational meaning. See [Alternatives — `ignoring` with `as`](#5-ignoring-with-as).
 * Aggregation `by`/`without` modifiers. The dev-summit consensus (cited by @colega and confirmed by @bboreham in [#15146](https://github.com/prometheus/prometheus/issues/15146)) was to leave aggregations alone.
