@@ -164,11 +164,13 @@ Producing a canonical (LHS-side-named) sigf on both sides means the rest of the 
 
 #### Conflict detection
 
-A few new conflict cases appear; the engine should raise a clear error at evaluation time when:
+The engine should raise a clear error at evaluation time (or, when possible, at parse time) for:
 
-1. A `group_x` alias (`c as d`) would write a label name (`c`) that already exists on the LHS with a different value. This mirrors today's behaviour where `group_left(c)` warns if `c` exists on both sides.
-2. An `on` alias (`a as b`) is paired with a `group_x` aliased label that targets the same name `a`. This is a self-inflicted collision; the parser can reject it statically: "alias target `a` conflicts with matching label `a`".
-3. The same alias source (`b`) or target (`a`) is named twice in `on()` or `group_x()`. Reject statically.
+1. **`on` alias target collides with an existing LHS label other than itself.** `on (a as b)` where the LHS series already has a label `a` is fine (we keep it). However if LHS series carry *both* `a` and `b` natively, the resulting matched series will still keep only `a`, dropping `b`. This is consistent with the principle "no `b` ends up on the result", but is worth noting in docs.
+2. **`group_x` alias would overwrite an LHS label with a different value.** `group_left (c as d)` where `c` exists on the LHS with a value different from the RHS's `d`. The current code path (`promql/engine.go:3231`) silently overwrites; for the aliased variant we should error, mirroring the existing one-to-one collision check.
+3. **`on` alias target conflicts with a `group_x` alias target.** `on (a as b) group_left (a as e)` is a self-inflicted collision because `a` is both kept from the LHS and overwritten by the RHS's `e`. Reject statically with the message `"alias target 'a' conflicts with matching label"`.
+4. **Same alias source or target twice in the same list.** `on (a as b, a as c)` or `on (a as b, c as b)`. Reject statically.
+5. **Alias target is `__name__`.** Currently `label_replace` permits writing into `__name__`; this proposal does *not*, to keep the join-time semantics aligned with the existing dropping-of-metric-name rule for arithmetic operators. Reject statically.
 
 Errors should follow the wording of the existing `"found duplicate series for the match group"` (`promql/engine.go:3066`) and `"multiple matches for labels"` (`promql/engine.go:3119`) messages.
 
@@ -237,15 +239,23 @@ The change is contained:
 
 ### Open questions ("known unknowns")
 
-* **Feature flag.** Should the new syntax be gated behind `--enable-feature=promql-experimental-functions` (as `info()` was — see [PROM-37 § Action Plan](https://github.com/prometheus/proposals/blob/main/proposals/0037-native-support-for-info-metrics-metadata.md)) for the first release? Recommendation: **no**, because (unlike `info()`) the change is purely syntactic sugar over existing semantics, and a feature flag for a parser-level change creates parsing ambiguities for clients/dashboards across versions.
+* **Feature flag.** Should the new syntax be gated behind `--enable-feature=promql-experimental-functions` (as `info()` was — see [PROM-37 — Action Plan](https://github.com/prometheus/proposals/blob/main/proposals/0037-native-support-for-info-metrics-metadata.md)) for the first release? Recommendation: **no for general availability**, because (unlike `info()`) the change is purely syntactic sugar over existing semantics, and a feature flag for a parser-level change creates parsing ambiguities for clients/dashboards across versions. A short experimental period (e.g. behind `promql-experimental-functions`) during the first one or two releases is acceptable to let downstream parsers catch up; remove the flag before promoting.
 * **Lezer/CodeMirror plugin versioning.** The web UI and the [Grafana PromQL CodeMirror plugin](https://github.com/prometheus/prometheus/tree/main/web/ui/module/codemirror-promql) need updating in lock-step with the parser. Out-of-date plugins will misclassify the `as` keyword as a metric/label name; suggest making `as` a *contextual* token in the lezer grammar too, so older queries that legitimately contain a `as` identifier elsewhere still parse.
 * **Linting.** Encourage `promtool check rules` and Grafana's `promtool`-equivalent to recommend the new syntax when they detect a pure-rename `label_replace`. Out of scope of this proposal but worth a follow-up.
 
 ### How we will test and verify
 
 * Round-trip tests: parse → print → parse must be a fixed point for every accepted query.
-* Equivalence tests in `promql/promqltest/testdata/operators.test`: a representative join expressed both with `as` and with `label_replace` must produce identical samples and labels.
-* Benchmark: a join with 10k series where the rename is on the "many" side; compare `BenchmarkRangeQuery` against the `label_replace` form and against the `info()` form.
+* Equivalence tests in `promql/promqltest/testdata/operators.test`: a representative join expressed both with `as` and with `label_replace` must produce identical samples and labels (modulo the documented result-cleanup difference).
+* Conflict tests: each of the five rejection cases in [§ Conflict detection](#conflict-detection) has a dedicated parse-error or eval-error test.
+* Benchmark: a join with 10k series where the rename is on the "many" side; compare `BenchmarkRangeQuery` against the `label_replace` form and against the `info()` form. Expectation: the `as` form is at least as fast as `label_replace`, since the rename only affects the per-step signature buffer rather than rebuilding `labels.Labels` for every series. Numbers reported via `benchstat` in the implementation PR (per the project's [PERF PR guidelines](https://github.com/prometheus/prometheus/blob/main/AGENTS.md#performance-work)).
+
+### Risks
+
+* **Parser ambiguity if `as` becomes contextual.** If `as` is recognised only inside `grouping_label_list`, a user's metric or label literally named `as` (allowed in UTF-8 label names) keeps working everywhere except inside `on(...)`/`group_x(...)`, where it would need quoting (`"as"`). Acceptable; we document and `promtool` lint.
+* **Downstream parsers and dashboard tooling.** Third-party PromQL parsers exist (Thanos query planner, Mimir query frontends, prom-client libraries, Loki LogQL's shared lexer where applicable). Each must accept the new token in the matching modifier. Cushion: the change is purely additive; old parsers reject queries that use `as` but continue to work for all other queries.
+* **Misreading the direction.** Users may write `on (exported_pod as pod)` expecting "treat exported_pod as pod". This is the *opposite* of the proposed convention. The promql linter should warn when both sides of `as` exist as label names on the *same* series matrix involved in the binop, suggesting the alternative spelling.
+* **Composition with `info()`.** `info()` returns enriched series that may include OTel-style dotted labels. A subsequent join via `on (snake as "dotted.label")` is well-defined and should be added as an explicit test case.
 
 ## Alternatives
 
@@ -331,11 +341,11 @@ Recording rules are appropriate for hot pre-aggregations, not for shape-shifting
 
 ## Action Plan
 
-* [ ] Land the grammar/parser changes behind a feature gate flag for the duration of the test suite addition, then remove the flag before release.
+* [ ] Land the grammar/parser changes behind `--enable-feature=promql-experimental-functions` for one or two releases, then promote.
 * [ ] Update `promql/parser/ast.go`, `printer.go`, and `prettier.go`.
-* [ ] Implement evaluator changes in `promql/engine.go` (per-side sigf, conflict checks in `resultMetric`).
-* [ ] Add `promql/promqltest/testdata/operators.test` cases for the new syntax (including equivalence with `label_replace`).
-* [ ] Update the Lezer/CodeMirror grammar and PromQL linter.
+* [ ] Implement evaluator changes in `promql/engine.go` (per-side `sigf`, conflict checks in `resultMetric`).
+* [ ] Add `promql/promqltest/testdata/operators.test` cases for the new syntax (including equivalence with `label_replace` and each conflict case).
+* [ ] Update the Lezer/CodeMirror grammar (`web/ui/module/lezer-promql`) and CodeMirror PromQL linter (`web/ui/module/codemirror-promql`).
 * [ ] Documentation: `/docs/querying/operators.md` and a cross-link from `/docs/querying/functions.md#label_replace`.
 * [ ] Optional follow-up: introduce a complementary `label_rename` function (separate proposal).
 * [ ] Optional follow-up: a `with` / `let` expression for query reuse (separate proposal, references [#6146](https://github.com/prometheus/prometheus/issues/6146) and [#11609](https://github.com/prometheus/prometheus/issues/11609)).
