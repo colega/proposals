@@ -19,7 +19,7 @@
   * [PromQL Binary operators documentation](https://prometheus.io/docs/prometheus/latest/querying/operators/#vector-matching).
   * [PromQL `label_replace` documentation](https://prometheus.io/docs/prometheus/latest/querying/functions/#label_replace).
 
-> TL;DR: Allow PromQL vector-matching binary operators to match across labels with different names on each side, by extending the `on(...)` and `group_left(...)`/`group_right(...)` lists to accept `lhs_label as rhs_label` (and `rhs_label as lhs_label`) pairs. The change replaces the `label_replace(..., "(.*)")` idiom that plagues queries spanning data sources with mismatched label naming.
+> TL;DR: Allow PromQL vector-matching binary operators to match across labels with different names on each side, by extending the `on(...)` and `group_left(...)`/`group_right(...)` lists to accept `source as alias` pairs (read as in SQL `SELECT col AS alias` and Python `import foo as bar`). The change replaces the `label_replace(..., "(.*)")` idiom that plagues queries spanning data sources with mismatched label naming.
 
 ## Why
 
@@ -54,8 +54,7 @@ The community has raised the request three times across nine years ([#2204](http
 
 * Allow vector-matching binary operators to join two sides whose matching labels are not identically named, without auxiliary functions.
 * Allow `group_left`/`group_right` to bring in labels under a different name than they carry on the "one" side.
-* Keep the syntax explicit about which side each name belongs to. No magic guessing of which side carries which label name.
-* Generate result metrics whose label set matches the LHS-side naming convention by default, since the LHS is the conventional "subject" of an enrichment join.
+* Keep the syntax direction unambiguous and aligned with the well-known `source as alias` convention (SQL, Python, TypeScript). The result-carried name is always the alias on the right of `as`.
 * Have the engine evaluate the new form at least as efficiently as the equivalent `label_replace(..., "(.*)")` workaround.
 * Preserve full backward compatibility: every currently-valid PromQL query keeps the same semantics and printed form.
 
@@ -82,24 +81,28 @@ grouping_label      = label_name | label_name "as" label_name ;
 grouping_label_list = grouping_label { "," grouping_label } ;
 ```
 
+`source as alias` reads exactly like SQL `SELECT col AS alias`, Python `import foo as bar`, and TypeScript `import { foo as bar }`: **source on the left of `as`, new name on the right**. The new name is the canonical name that ends up on the result.
+
 The keyword `as` is currently not reserved by the PromQL lexer ([`promql/parser/lex.go:108-150`](https://github.com/prometheus/prometheus/blob/main/promql/parser/lex.go) lists the reserved identifiers — `as` is not among them and is not used by any existing function or modifier).
 
-For `on(a as b)` the semantics are:
+For `on(b as a)` the semantics are:
 
-* The series on the LHS contributes its label `a` to the match signature, under the canonical name `a`.
-* The series on the RHS contributes its label `b` to the match signature, under the same canonical name `a`.
-* The resulting matched series carry the LHS-side name `a`. Label `b` is *not* preserved on the result.
+* The RHS series's label `b` is treated as if it had name `a` for the purpose of matching. The LHS series contributes its label `a` natively.
+* The matching signature uses the canonical name `a` on both sides.
+* The resulting matched series carry the canonical name `a`. The RHS's original label `b` is *not* preserved on the result.
 
-For `group_left(c as d)` (and symmetrically `group_right`) the semantics are:
+For `group_left(d as c)` (and symmetrically `group_right`) the semantics are:
 
-* The "one" side's label `d` is copied into the result under name `c`.
-* The original `d` is not added to the result.
+* The "one" side's label `d` is copied into the result under the canonical name `c`.
+* The "one" side's original `d` is not added to the result under name `d`.
+
+In both cases the canonical name (the `alias` after `as`) is the name the result carries. The proposal does not change which side is the result's "subject": `on()` still keeps LHS-side identity and `group_left`/`group_right` still overlay the "one" side's `Include` labels (`promql/engine.go:3199-3228`).
 
 `on()` and `group_x()` aliases are independent of each other. Multiple aliases in the same list are allowed. Bare labels and aliased labels can be mixed:
 
 ```promql
 container_fs_reads_total{}
-* on (pod as exported_pod, namespace) group_left (node as exported_node)
+* on (exported_pod as pod, namespace) group_left (exported_node as node)
   some_custom_pod_info{}
 ```
 
@@ -118,13 +121,15 @@ except for the differences in result-label cleanup spelled out below.
 
 #### Direction of the `as` operator
 
-The pattern is **LHS-side-name `as` RHS-side-name**, mirroring the existing convention that `on(label_x)` keeps the LHS series' identity (`promql/engine.go:3199-3228`'s `resultMetric` already keeps LHS labels and overlays the "one" side's `Include` labels). In particular, for `*`, `/`, `+`, `-`, `==`, `>` etc. binary operators, the result drops the metric name and keeps the LHS-side identifying labels; this proposal does not change that. The name preserved is the LHS-side name.
+The mnemonic is **`source as alias`**, the same direction as SQL, Python `import`, TypeScript imports, Kusto `extend X = Y` (reversed but equally directional). The label name that survives on the result is the alias, on the right of `as`.
 
-Two alternative orderings — `rhs_name as lhs_name` and `lhs_name = rhs_name` — were considered and rejected (see [Alternatives — direction and operator choice](#4-on-a-as-b-vs-on-b-as-a--direction-and-operator-choice)).
+For `on(...)`, this means the RHS label name is being aliased to the LHS canonical name (since the LHS is the side whose identifying labels survive). For `group_left(...)`, the RHS-side ("one"-side) source is being aliased to the canonical name that will appear on the result. For `group_right(...)`, the LHS-side ("one"-side) source is being aliased.
+
+The two alternative orderings — `alias as source` (canonical-first) and `lhs_name = rhs_name` — were considered and rejected (see [Alternatives — direction and operator choice](#4-direction-and-operator-choice-of-the-as-syntax)).
 
 #### Many-to-one and one-to-many
 
-`group_left` and `group_right` already designate which side is the "one" side. The grammar is unchanged: `on (lhs as rhs) group_left (include_as include_rhs)` reads "LHS's `lhs` matches RHS's `rhs`; include RHS's `include_rhs` in the result under name `include_as`".
+`group_left` and `group_right` already designate which side is the "one" side. The grammar is unchanged: `on (rhs_src as canonical) group_left (rhs_src_inc as canonical_inc)` reads "match LHS's `canonical` against RHS's `rhs_src` aliased to `canonical`; include RHS's `rhs_src_inc` on the result under the canonical name `canonical_inc`".
 
 #### Quoted UTF-8 label names
 
@@ -150,27 +155,27 @@ if matching.On {
 
 To handle distinct label names per side, two changes are needed:
 
-1. `VectorMatching` ([`promql/parser/ast.go:307-323`](https://github.com/prometheus/prometheus/blob/main/promql/parser/ast.go)) gains a parallel slice describing the RHS-side names. When the slice is unset, both sides use the same `MatchingLabels` slice — preserving the current behaviour. When set, the slices are the same length and aligned by index.
-2. `rangeEval` produces a per-side `sigf`. The LHS uses `MatchingLabels` (existing behaviour); the RHS uses the RHS-aliased names but writes them into the signature buffer under the LHS names. Concretely, the cheap implementation is to copy the RHS series's labels into a small builder, rename the aliased labels in place, and hash the result — only the labels referenced by the match key are touched.
+1. `VectorMatching` ([`promql/parser/ast.go:307-323`](https://github.com/prometheus/prometheus/blob/main/promql/parser/ast.go)) gains a parallel slice describing the RHS-side source names. `MatchingLabels` stays as the canonical (alias) names — the names used on the result and on the LHS. The new slice (e.g. `MatchingLabelsRHSSource []string`, aligned by index with `MatchingLabels`) holds the RHS source names; when unset, both sides use `MatchingLabels` — preserving the current behaviour.
+2. `rangeEval` produces a per-side `sigf`. The LHS uses `MatchingLabels` (existing behaviour). The RHS reads its source names but writes them into the signature buffer under the canonical names. Concretely, the cheap implementation is to copy each RHS series's relevant labels into a small builder, rename them to the canonical names, and hash the result — only the labels referenced by the match key are touched.
 
-Producing a canonical (LHS-side-named) sigf on both sides means the rest of the matching algorithm in `VectorBinop` ([`promql/engine.go:3030-3194`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) does not need to change.
+Producing a canonical-named sigf on both sides means the rest of the matching algorithm in `VectorBinop` ([`promql/engine.go:3030-3194`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) does not need to change.
 
 #### Result metric
 
 `resultMetric` ([`promql/engine.go:3199-3240`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) builds the result by keeping the LHS labels (`enh.lb.Keep(matching.MatchingLabels...)` for `on()`), then overlaying `Include` labels from the RHS. With `as` aliases:
 
-* For `on (a as b)`, the LHS label `a` is already kept by name; nothing changes on the LHS side. The RHS label `b` is *not* added to the result.
-* For `group_left (c as d)` (and `group_right` symmetric), the RHS label `d` is fetched and written to the result under name `c`. If `c` already exists on the LHS, the conflict-detection rule below applies.
+* For `on (b as a)`, the LHS label `a` is already kept by name; nothing changes on the LHS side. The RHS label `b` is *not* added to the result.
+* For `group_left (d as c)` (and `group_right` symmetric), the RHS label `d` is fetched and written to the result under the canonical name `c`. If `c` already exists on the LHS, the conflict-detection rule below applies.
 
 #### Conflict detection
 
-The engine should raise a clear error at evaluation time (or, when possible, at parse time) for:
+The engine should raise a clear error at evaluation time (or, when possible, at parse time) for the cases below. We name the alias as `source as canonical` throughout, so that `b as a` means "RHS source `b`, canonical name `a`".
 
-1. **`on` alias target collides with an existing LHS label other than itself.** `on (a as b)` where the LHS series already has a label `a` is fine (we keep it). However if LHS series carry *both* `a` and `b` natively, the resulting matched series will still keep only `a`, dropping `b`. This is consistent with the principle "no `b` ends up on the result", but is worth noting in docs.
-2. **`group_x` alias would overwrite an LHS label with a different value.** `group_left (c as d)` where `c` exists on the LHS with a value different from the RHS's `d`. The current code path (`promql/engine.go:3231`) silently overwrites; for the aliased variant we should error, mirroring the existing one-to-one collision check.
-3. **`on` alias target conflicts with a `group_x` alias target.** `on (a as b) group_left (a as e)` is a self-inflicted collision because `a` is both kept from the LHS and overwritten by the RHS's `e`. Reject statically with the message `"alias target 'a' conflicts with matching label"`.
-4. **Same alias source or target twice in the same list.** `on (a as b, a as c)` or `on (a as b, c as b)`. Reject statically.
-5. **Alias target is `__name__`.** Currently `label_replace` permits writing into `__name__`; this proposal does *not*, to keep the join-time semantics aligned with the existing dropping-of-metric-name rule for arithmetic operators. Reject statically.
+1. **`on` canonical collides with a different RHS-side label.** `on (b as a)` where the RHS series carry *both* `a` and `b` natively, with different values. After aliasing, the RHS series ends up with two labels both named `a` — one natively, one via the alias. The engine should error rather than silently picking one. (A consistent shortcut is to require: if RHS has a native `a`, the alias must match its value.)
+2. **`group_x` canonical would overwrite an LHS label with a different value.** `group_left (d as c)` where the LHS has a label `c` with a different value than the RHS's `d`. The current code path (`promql/engine.go:3231`) silently overwrites; for the aliased variant we error, mirroring the existing one-to-one collision check.
+3. **`on` canonical conflicts with a `group_x` canonical.** `on (b as a) group_left (e as a)` is a self-inflicted collision because `a` is both kept from the LHS and overwritten by the RHS's `e`. Reject statically with the message `"alias target 'a' conflicts with matching label"`.
+4. **Same source or canonical twice in the same list.** `on (b as a, c as a)` or `on (b as a, b as c)`. Reject statically.
+5. **Canonical is `__name__`.** Currently `label_replace` permits writing into `__name__`; this proposal does *not*, to keep the join-time semantics aligned with the existing drop-of-metric-name rule for arithmetic operators. Reject statically.
 
 Errors should follow the wording of the existing `"found duplicate series for the match group"` (`promql/engine.go:3066`) and `"multiple matches for labels"` (`promql/engine.go:3119`) messages.
 
@@ -185,9 +190,9 @@ Errors should follow the wording of the existing `"found duplicate series for th
 For every join expressible with `as` there is a (more verbose) `label_replace` form:
 
 ```promql
-A * on(x) group_left(y) label_replace(label_replace(B, "x", "$1", "x'", "(.*)"), "y", "$1", "y'", "(.*)")
+A * on(x) group_left(y) label_replace(label_replace(B, "x", "$1", "x_src", "(.*)"), "y", "$1", "y_src", "(.*)")
 ≡
-A * on(x as x') group_left(y as y') B
+A * on(x_src as x) group_left(y_src as y) B
 ```
 
 The reverse direction is also true, modulo two intentional differences:
@@ -211,19 +216,21 @@ becomes:
 
 ```promql
 container_fs_reads_total{}
-* on(pod as exported_pod) group_left
+* on(exported_pod as pod) group_left
   some_custom_pod_info{}
 ```
 
-A second motivating case from [#15146](https://github.com/prometheus/prometheus/issues/15146) and [#14984](https://github.com/prometheus/prometheus/issues/14984), enriching with multiple info metrics through aliased labels:
+Read aloud: "Match `container_fs_reads_total` against `some_custom_pod_info` on `pod`, where on the right side `pod` is called `exported_pod`."
+
+A second motivating case from [#15146](https://github.com/prometheus/prometheus/issues/15146) and [#14984](https://github.com/prometheus/prometheus/issues/14984), enriching with `target_info` whose OTel-flavoured labels carry dots:
 
 ```promql
 rate(http_server_request_duration_seconds_count[2m])
-* on (job, instance) group_left (k8s_cluster_name as "k8s.cluster.name")
+* on (job, instance) group_left ("k8s.cluster.name" as k8s_cluster_name)
   target_info
 ```
 
-— letting users keep the conventional `k8s_cluster_name` snake-case naming in their dashboards even when ingesting OTel resource attributes that arrive as `k8s.cluster.name`.
+— letting users keep the conventional snake-case `k8s_cluster_name` in their dashboards even when the ingested OTel resource attribute arrives as `k8s.cluster.name`.
 
 ### Implementation steps
 
@@ -232,7 +239,7 @@ The change is contained:
 1. **Lexer/parser** ([`promql/parser/lex.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/lex.go), [`promql/parser/generated_parser.y`](https://github.com/prometheus/prometheus/blob/main/promql/parser/generated_parser.y)). Add `AS` as a contextual token (only recognised inside `grouping_label_list`, to avoid breaking metric/label names that may legitimately be `as`). Extend `grouping_label` to accept `label "as" label`.
 2. **AST** ([`promql/parser/ast.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/ast.go)). Add an optional `MatchingLabelsRHS []string` (and `IncludeRHS []string` for `group_x`) to `VectorMatching`, aligned by index. Document the invariant in the struct comment.
 3. **Printer** ([`promql/parser/printer.go:148-189`](https://github.com/prometheus/prometheus/blob/main/promql/parser/printer.go)). Emit `lhs as rhs` when the slices differ at an index; emit a bare label otherwise. Round-trip property tests against the existing PromQL test suite.
-4. **Evaluator** ([`promql/engine.go`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)). Per-side `sigf` in `rangeEval`. Conditional alias copy in `resultMetric`. Add unit + table-driven tests in `promql/promqltest/testdata/` covering: simple `on as`, `group_left` rename, `group_right` rename, multiple aliases, alias colliding with existing label, alias colliding with `__name__`, mixing aliased and bare labels, alias with quoted UTF-8 label names, alias inside `bool` and `fill` modifiers.
+4. **Evaluator** ([`promql/engine.go`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)). Per-side `sigf` in `rangeEval`. Conditional alias copy in `resultMetric`. Add unit + table-driven tests in `promql/promqltest/testdata/` covering: simple `on (src as alias)`, `group_left` rename, `group_right` rename, multiple aliases, alias canonical colliding with existing LHS label, alias canonical equal to `__name__` (must error), mixing aliased and bare labels, alias with quoted UTF-8 label names, alias inside `bool` and `fill` modifiers.
 5. **Web UI grammar** ([`web/ui/module/lezer-promql/src/promql.grammar`](https://github.com/prometheus/prometheus/blob/main/web/ui/module/lezer-promql/src/promql.grammar)). Recognise `as` inside `MatchingModifierClause` and `GroupingLabels`. Update `web/ui/module/codemirror-promql` autocompletion and linting.
 6. **Documentation.** Update [Operators / Vector matching](https://prometheus.io/docs/prometheus/latest/querying/operators/#vector-matching) docs. Add an example to the [`label_replace`](https://prometheus.io/docs/prometheus/latest/querying/functions/#label_replace) page pointing users to the new syntax when their use of `label_replace` is a pure rename.
 7. **Release notes / migration.** Pure addition, no migration needed. Mention in the changelog under `[FEATURE]`.
@@ -254,8 +261,8 @@ The change is contained:
 
 * **Parser ambiguity if `as` becomes contextual.** If `as` is recognised only inside `grouping_label_list`, a user's metric or label literally named `as` (allowed in UTF-8 label names) keeps working everywhere except inside `on(...)`/`group_x(...)`, where it would need quoting (`"as"`). Acceptable; we document and `promtool` lint.
 * **Downstream parsers and dashboard tooling.** Third-party PromQL parsers exist (Thanos query planner, Mimir query frontends, prom-client libraries, Loki LogQL's shared lexer where applicable). Each must accept the new token in the matching modifier. Cushion: the change is purely additive; old parsers reject queries that use `as` but continue to work for all other queries.
-* **Misreading the direction.** Users may write `on (exported_pod as pod)` expecting "treat exported_pod as pod". This is the *opposite* of the proposed convention. The promql linter should warn when both sides of `as` exist as label names on the *same* series matrix involved in the binop, suggesting the alternative spelling.
-* **Composition with `info()`.** `info()` returns enriched series that may include OTel-style dotted labels. A subsequent join via `on (snake as "dotted.label")` is well-defined and should be added as an explicit test case.
+* **Misreading the direction.** The chosen `source as alias` direction matches SQL/Python/TS, but PromQL has historically had no `as` keyword, so users may not have a strong prior. The risk is largely mitigated by the universal convention; the linter can additionally warn when both names in an alias exist as label names on the *same* series matrix involved in the binop, which usually signals a swapped direction.
+* **Composition with `info()`.** `info()` returns enriched series that may include OTel-style dotted labels. A subsequent join via `on ("dotted.label" as snake)` is well-defined and should be added as an explicit test case.
 
 ## Alternatives
 
@@ -277,9 +284,9 @@ container_fs_reads_total{}
 
 `label_rename` could still be added as a complement (cheaper than `label_replace`, useful outside a join). It is **out of scope** for this proposal but is not foreclosed.
 
-### 2. A `with (rhs_label as lhs_label) (...)` expression
+### 2. A `with (source as alias) (...)` expression
 
-Proposed by @colega in [#15146](https://github.com/prometheus/prometheus/issues/15146):
+Proposed by @colega in [#15146](https://github.com/prometheus/prometheus/issues/15146) (using the same `source as alias` direction as this proposal):
 
 ```promql
 container_fs_reads_total{}
@@ -305,24 +312,28 @@ A `with` expression is a strictly more powerful future feature that could subsum
 
 * `=` inside `on(...)` is ambiguous when read in isolation: it looks like a label matcher, and several parsers/linters in the ecosystem already special-case the `name=value` shape for selectors.
 * Inside `group_left(c=d)` the `=` reads like "set `c` to literal `d`", not "include `d` and call it `c`".
-* SQL's `JOIN ... ON a.x = b.y` is a *condition* with an explicit symmetric meaning. `on (a=b)` lacks the side annotations and visually doubles down on the wrong mental model. `as` is asymmetric by convention and inherits the SQL `SELECT col AS alias` mental model — the destination/canonical name is the alias on the left of `as`.
+* SQL's `JOIN ... ON a.x = b.y` is a *condition* with an explicit symmetric meaning. `on (a=b)` lacks the side annotations and doubles down on the wrong mental model. `as` is directional by convention and inherits the SQL `SELECT col AS alias` mental model — the source is on the left of `as`, the canonical/result name on the right.
 
-### 4. `on (a as b)` vs `on (b as a)` — direction and operator choice
+### 4. Direction and operator choice of the `as` syntax
 
 Variants considered:
 
-* **`lhs_name as rhs_name`** (this proposal): "Match LHS's `lhs_name` against RHS's `rhs_name`; canonical name is `lhs_name`."
-* **`rhs_name as lhs_name`**: reads naturally in English ("treat `exported_pod` as `pod`") but is *asymmetric in the wrong direction*: it commits to the RHS being the side being renamed, even though that is convention, not a hard rule. With `group_left` and `group_right` we already let either side be the "one" side; the alias direction should not encode side-ness.
-* **`lhs.name = rhs.name`**: explicit but more verbose, and introduces `.` as a label namespace separator (PromQL has so far used `.` only inside UTF-8 label names like `service.name`, which is now legal).
+* **`source as alias`** (this proposal): source on the left of `as`, canonical/result name on the right. Matches SQL `SELECT col AS alias`, Python `import foo as bar`, TypeScript `import { foo as bar }`. For `on (exported_pod as pod)` the reader's universal mental model gives the correct semantics on first read.
+* **`alias as source`** (canonical-first): would read "the canonical name is on the left of `as`" — `on (pod as exported_pod)`. This is the order an earlier draft of this proposal used. It was rejected because:
+  * It contradicts every well-known language with an `X as Y` alias form (SQL, Python, TS, Kusto `extend Y = X` aside).
+  * For `group_left (node as exported_node)` it reads "label `node` becomes `exported_node`" — the opposite of what happens; readers consistently misinterpret it (see the discussion that prompted the flip, in the proposal's review thread).
+  * It encodes a "LHS is always the canonical side" invariant; with `group_right` the canonical side is the RHS, so the invariant either breaks or forces the user to remember a different rule per modifier. With `source as alias`, the rule is uniform: "what's after `as` is what you'll see on the result".
+* **`lhs.name = rhs.name`**: explicit but more verbose, and introduces `.` as a label namespace separator that conflicts with the legal use of `.` inside UTF-8 label names (`service.name`, see [PROM-28](https://github.com/prometheus/proposals/blob/main/proposals/0028-utf8.md)).
+* **`name=other_name`** (reuse `=`, see also Alternative 3): rejected for the symmetry reasons discussed there; the `=` token is also already overloaded in label matchers.
 
-The chosen form has the property that *the LHS name is always on the left of `as`*, regardless of `group_left` vs `group_right`, regardless of side cardinalities. This is the same convention as the result-metric labelling.
+The chosen form has the property that **whatever name appears to the right of `as` is the name carried on the result**, irrespective of `on()` vs `group_left` vs `group_right`. This is a single rule, not three.
 
 ### 5. `ignoring` with `as`
 
-We considered allowing `ignoring (a as b)` to mean "ignore `a` on the LHS and `b` on the RHS". Rejected:
+We considered allowing `ignoring (b as a)` to mean "ignore `b` on the RHS and `a` on the LHS". Rejected:
 
 * `ignoring` removes labels from the match key; the names of removed labels don't propagate to the result, so the asymmetric naming has no observable effect.
-* The semantics are confusing: `ignoring(a as b)` could be read as "rename `b` to `a` and then ignore it" — what does that mean? Reject statically with a parser error.
+* The semantics are confusing: `ignoring(b as a)` would read as "rename `b` to `a` and then ignore it" — what does that mean? Reject statically with a parser error.
 
 ### 6. Pre-built "info-style" or schema metadata
 
