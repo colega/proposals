@@ -99,7 +99,7 @@ For `group_left(c as d)` (and symmetrically `group_right`) the semantics are:
 
 ```promql
 container_fs_reads_total{}
-* on (pod as exported_pod, namespace) group_left (pool as exported_pool)
+* on (pod as exported_pod, namespace) group_left (node as exported_node)
   some_custom_pod_info{}
 ```
 
@@ -107,10 +107,10 @@ is equivalent to:
 
 ```promql
 container_fs_reads_total{}
-* on (pod, namespace) group_left (pool)
+* on (pod, namespace) group_left (node)
   label_replace(
     label_replace(some_custom_pod_info{}, "pod", "$1", "exported_pod", "(.*)"),
-    "pool", "$1", "exported_pool", "(.*)"
+    "node", "$1", "exported_node", "(.*)"
   )
 ```
 
