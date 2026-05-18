@@ -19,7 +19,7 @@
   * [PromQL Binary operators documentation](https://prometheus.io/docs/prometheus/latest/querying/operators/#vector-matching).
   * [PromQL `label_replace` documentation](https://prometheus.io/docs/prometheus/latest/querying/functions/#label_replace).
 
-> TL;DR: Allow PromQL vector-matching binary operators to match across labels with different names on each side by extending the modifier syntax with two operators that reuse conventions familiar to every programmer: `==` for the match condition in `on(...)` and `=` for the rename binding in `group_left(...)`/`group_right(...)`. `A * on(pod == exported_pod, namespace) group_left(node = exported_node) B` reads as "match LHS's `pod` against RHS's `exported_pod`, and `namespace` on both; include `node` (sourced from RHS's `exported_node`)". The change replaces the `label_replace(..., "(.*)")` idiom that plagues queries spanning data sources with mismatched label naming.
+> TL;DR: Allow PromQL vector-matching binary operators to match across labels with different names on each side by extending the modifier syntax with three operators chosen so that the operator itself states the semantics: `==` for the match condition in `on(...)`, `<-` for the rename binding in `group_left(...)`, and `->` for the rename binding in `group_right(...)`. The arrow always points to the destination (the label name that ends up on the result), and the arrow direction matches the modifier direction. `A * on(pod == exported_pod, namespace) group_left(node <- exported_node) B` reads as "match LHS's `pod` against RHS's `exported_pod`, and `namespace` on both; include `node`, sourced from RHS's `exported_node`". The change replaces the `label_replace(..., "(.*)")` idiom that plagues queries spanning data sources with mismatched label naming.
 
 ## Why
 
@@ -79,17 +79,23 @@ Extend the grammar of `on(...)`, `group_left(...)` and `group_right(...)`. Each 
 
 * a bare label name (existing behaviour, name on both sides identical);
 * inside `on(...)` only — a **match predicate** `LHS_label == RHS_label`;
-* inside `group_left(...)` / `group_right(...)` only — a **rename binding** `dst = src`.
+* inside `group_left(...)` only — a **rename binding** `dst <- src`, where `src` is the RHS source name;
+* inside `group_right(...)` only — a **rename binding** `src -> dst`, where `src` is the LHS source name.
 
 ```ebnf
 on_item            = label_name | label_name "==" label_name ;
-group_item         = label_name | label_name "=" label_name ;
+group_left_item    = label_name | label_name "<-" label_name ;
+group_right_item   = label_name | label_name "->" label_name ;
 
-on_list            = on_item    { "," on_item } ;
-group_list         = group_item { "," group_item } ;
+on_list            = on_item          { "," on_item } ;
+group_left_list    = group_left_item  { "," group_left_item } ;
+group_right_list   = group_right_item { "," group_right_item } ;
 ```
 
-Operator choice mirrors C, C++, Go, Java, JavaScript, Rust, etc.: **`==` is a comparison, `=` is an assignment**. Inside `on(...)` the relationship between the two sides is a match condition — `==` reads correctly. Inside `group_left(...)` the relationship is "destination gets the value from source" — `=` reads correctly.
+Operator choice:
+
+* **`==` in `on(...)`** mirrors C, C++, Go, Java, JavaScript, Rust, etc.: `==` is a comparison. Match condition between LHS and RHS series → `==` reads correctly.
+* **`<-` in `group_left(...)` and `->` in `group_right(...)`** are arrows whose head points to the destination (the label name that survives on the result) and whose tail points to the source (the label name on the "one" side). The arrow direction matches the modifier direction, so `group_left` always uses `<-` and `group_right` always uses `->`. This removes the per-modifier convention readers would otherwise have to learn.
 
 #### Semantics — `on(LHS_label == RHS_label)`
 
@@ -99,15 +105,23 @@ Operator choice mirrors C, C++, Go, Java, JavaScript, Rust, etc.: **`==` is a co
 * Bare labels in the list behave as today: `on(a)` ≡ `on(a == a)`.
 * `LHS_label` and `RHS_label` may both be quoted UTF-8 names (`on("k8s.pod.name" == pod)`), supporting OTel-flavoured label names introduced by [PROM-28](https://github.com/prometheus/proposals/blob/main/proposals/0028-utf8.md).
 
-#### Semantics — `group_left(dst = src)` / `group_right(dst = src)`
+#### Semantics — `group_left(dst <- src)`
 
-* The "one" side's label `src` is copied into the result under the name `dst`.
-* The "one" side's original `src` is not added to the result under name `src`.
-* For `group_left`, the "one" side is the RHS. For `group_right`, the "one" side is the LHS.
-* Bare labels behave as today: `group_left(a)` ≡ `group_left(a = a)`.
+* The RHS series's label `src` is copied into the result under the name `dst`.
+* The RHS's original `src` is not added to the result under name `src`.
+* Bare labels behave as today: `group_left(a)` ≡ `group_left(a <- a)`.
 * Both `dst` and `src` may be quoted UTF-8 names.
 
-The two operators occupy different modifier scopes — `==` is only legal inside `on(...)`, `=` is only legal inside `group_left(...)` / `group_right(...)`. The parser rejects the wrong operator in the wrong scope with a hint to swap.
+#### Semantics — `group_right(src -> dst)`
+
+* The LHS series's label `src` is copied into the result under the name `dst`.
+* The LHS's original `src` is not added to the result under name `src`.
+* Bare labels behave as today: `group_right(a)` ≡ `group_right(a -> a)`.
+* Both `src` and `dst` may be quoted UTF-8 names.
+
+In both arrow forms the **destination is at the arrowhead**; the source is at the arrowtail. Reading left-to-right, the arrow shows data flow from the source side toward the result. The arrow direction is the same as the modifier direction (`group_left` → arrow points left, `group_right` → arrow points right), so neither symbol is legal in the other modifier.
+
+Each operator is scoped to its modifier: `==` is only legal inside `on(...)`, `<-` only inside `group_left(...)`, `->` only inside `group_right(...)`. The parser rejects the wrong operator in the wrong scope with a clear message.
 
 #### Backward compatibility
 
@@ -118,7 +132,7 @@ Every currently-valid `on()` / `group_left()` / `group_right()` list keeps its m
 The grammar rule `grouping_label : maybe_label | STRING` in [`promql/parser/generated_parser.y:418-433`](https://github.com/prometheus/prometheus/blob/main/promql/parser/generated_parser.y) already accepts double-quoted UTF-8 names. The new rules accept them on either side of `==` and `=`:
 
 ```promql
-* on("k8s.pod.name" == pod) group_left("k8s.cluster.name" = cluster) target_info
+* on("k8s.pod.name" == pod) group_left(cluster <- "k8s.cluster.name") target_info
 ```
 
 ### Worked examples
@@ -145,7 +159,7 @@ Combined match + include rename:
 
 ```promql
 container_fs_reads_total{}
-* on(pod == exported_pod, namespace) group_left(node = exported_node)
+* on(pod == exported_pod, namespace) group_left(node <- exported_node)
   some_custom_pod_info{}
 ```
 
@@ -155,11 +169,19 @@ OTel-flavoured `target_info` enrichment ([#14984](https://github.com/prometheus/
 
 ```promql
 rate(http_server_request_duration_seconds_count[2m])
-* on(job, instance) group_left(k8s_cluster_name = "k8s.cluster.name")
+* on(job, instance) group_left(k8s_cluster_name <- "k8s.cluster.name")
   target_info
 ```
 
 Users keep the conventional snake-case `k8s_cluster_name` on the result even when the ingested OTel resource attribute arrives as `k8s.cluster.name`.
+
+`group_right` mirrored example — keep the RHS series as the "subject" and pull an info label in from the LHS, renaming on the way:
+
+```promql
+target_info
+* on(job, instance) group_right(label_from_lhs -> exported_label)
+  rate(http_server_request_duration_seconds_count[2m])
+```
 
 ### Semantics — engine details
 
@@ -187,8 +209,8 @@ Producing canonically-named signatures on both sides keeps the rest of `VectorBi
 `resultMetric` ([`promql/engine.go:3199-3240`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) keeps LHS labels and overlays `Include` labels from the RHS. With the new operators:
 
 * `on(a == b)`: LHS series already has `a` natively, and `enh.lb.Keep(matching.MatchingLabels...)` keeps `a`. RHS's `b` is *not* added to the result.
-* `group_left(c = d)`: the engine fetches RHS's `d` and writes it under name `c`. If `c` already exists on the LHS, the conflict-detection rule below applies. `Include` becomes an aligned pair of slices in `VectorMatching` (`Include []string` is the destination/result names; new `IncludeRHS []string` is the source names on the "one" side).
-* `group_right(c = d)`: symmetric — RHS-side names take the "many" / result role after the internal swap; LHS's `d` is fetched and written under `c`.
+* `group_left(c <- d)`: the engine fetches RHS's `d` and writes it under name `c`. If `c` already exists on the LHS, the conflict-detection rule below applies. `Include` becomes an aligned pair of slices in `VectorMatching` (`Include []string` is the destination/result names; new `IncludeSource []string` is the source names on the "one" side).
+* `group_right(d -> c)`: symmetric — RHS-side names take the "many" / result role after the internal swap; LHS's `d` is fetched and written under `c`.
 
 #### Conflict detection
 
@@ -197,10 +219,13 @@ The engine should raise a clear error at evaluation time (or, when possible, at 
 1. **Same LHS canonical listed twice in `on(...)`.** `on(a == b, a == c)` — LHS's `a` cannot match two different RHS labels simultaneously. Reject statically.
 2. **Same RHS source listed twice in `on(...)`.** `on(a == b, c == b)` — symmetric ambiguity. Reject statically.
 3. **Mixed bare and predicate that collide.** `on(a, a == b)` — same canonical listed both bare and renamed. Reject statically.
-4. **`group_x(dst = src)` `dst` collides with `on(...)` canonical with a different value.** `on(a == b) group_left(a = e)` overlays `a` on the result with the RHS's `e` value while `a` was kept from the LHS. Self-collision; reject statically.
-5. **`group_x(dst = src)` `dst` collides with an existing LHS label.** Mirror the existing one-to-one collision check in `promql/engine.go:3231`, which silently overwrites today; for the renamed form we error.
+4. **`group_x` rename `dst` collides with `on(...)` canonical with a different value.** `on(a == b) group_left(a <- e)` overlays `a` on the result with the RHS's `e` value while `a` was kept from the LHS. Self-collision; reject statically.
+5. **`group_x` rename `dst` collides with an existing LHS label.** Mirror the existing one-to-one collision check in `promql/engine.go:3231`, which silently overwrites today; for the renamed form we error.
 6. **`dst` is `__name__`.** `label_replace` permits writing `__name__`; this proposal does not, to keep join-time semantics aligned with the existing drop-of-metric-name rule for arithmetic operators. Reject statically.
-7. **Wrong operator in wrong scope.** `on(a = b)` or `group_left(a == b)` — parser rejects with a hint to swap (`use '==' inside on(...)`; `use '=' inside group_left(...)`).
+7. **Wrong operator in wrong scope.** Each operator is legal only in one modifier. Parser rejects with a hint:
+   * `on(a <- b)` or `on(a -> b)` → `"use '==' inside on(...)"`.
+   * `group_left(a == b)` or `group_left(a -> b)` → `"use '<-' inside group_left(...)"`.
+   * `group_right(a == b)` or `group_right(a <- b)` → `"use '->' inside group_right(...)"`.
 
 Error messages follow the wording of the existing `"found duplicate series for the match group"` ([`promql/engine.go:3066`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) and `"multiple matches for labels"` ([`promql/engine.go:3119`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)) messages.
 
@@ -217,7 +242,7 @@ For every join expressible with the new operators there is a (more verbose) `lab
 ```promql
 A * on(x) group_left(y) label_replace(label_replace(B, "x", "$1", "x_src", "(.*)"), "y", "$1", "y_src", "(.*)")
 ≡
-A * on(x == x_src) group_left(y = y_src) B
+A * on(x == x_src) group_left(y <- y_src) B
 ```
 
 Modulo two intentional differences, both improvements:
@@ -227,11 +252,11 @@ Modulo two intentional differences, both improvements:
 
 ### Implementation steps
 
-1. **Lexer/parser** ([`promql/parser/lex.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/lex.go), [`promql/parser/generated_parser.y`](https://github.com/prometheus/prometheus/blob/main/promql/parser/generated_parser.y)). The tokens `=` (EQL) and `==` (EQLC) are already lexed for label matchers and value comparison respectively. Extend `grouping_label_list` to accept the predicate / binding shapes. No new keyword tokens are required.
-2. **AST** ([`promql/parser/ast.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/ast.go)). Add `MatchingLabelsRHS []string` (aligned with `MatchingLabels`) and `IncludeRHS []string` (aligned with `Include`) to `VectorMatching`. Document the alignment invariant in the struct comment.
-3. **Printer** ([`promql/parser/printer.go:148-189`](https://github.com/prometheus/prometheus/blob/main/promql/parser/printer.go)). Emit `lhs == rhs` / `dst = src` when the parallel slices differ at an index; emit a bare label otherwise. Round-trip property tests against the existing PromQL test suite.
-4. **Evaluator** ([`promql/engine.go`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)). Per-side `sigf` in `rangeEval`. Conditional rename copy in `resultMetric`. Add unit + table-driven tests in `promql/promqltest/testdata/` covering: simple `on (a == b)`, multi-label match with mixed bare and predicate items, `group_left` rename, `group_right` rename, multiple renames, `dst` colliding with existing LHS label, `dst` equal to `__name__` (must error), aliasing with quoted UTF-8 label names, interaction with `bool`, interaction with `fill` / `fill_left` / `fill_right`.
-5. **Web UI grammar** ([`web/ui/module/lezer-promql/src/promql.grammar`](https://github.com/prometheus/prometheus/blob/main/web/ui/module/lezer-promql/src/promql.grammar)). Recognise `==` inside `on(...)` and `=` inside `group_left(...)` / `group_right(...)`. Update `web/ui/module/codemirror-promql` autocompletion and linting (the linter should hint when the wrong operator is used in the wrong scope).
+1. **Lexer/parser** ([`promql/parser/lex.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/lex.go), [`promql/parser/generated_parser.y`](https://github.com/prometheus/prometheus/blob/main/promql/parser/generated_parser.y)). `==` (EQLC) is already lexed for value comparison. `<-` and `->` are not lexed today; add them as two-character operators next to the existing `<=`/`>=`/`</`/`>/` paths at `promql/parser/lex.go:468-487`. They are pure additions and do not conflict with any existing token (`<` and `>` continue to lex as `LSS`/`GTR` unless followed by `-`). Extend `grouping_label_list` to accept the predicate / binding shapes.
+2. **AST** ([`promql/parser/ast.go`](https://github.com/prometheus/prometheus/blob/main/promql/parser/ast.go)). Add `MatchingLabelsRHS []string` (aligned with `MatchingLabels`) and `IncludeSource []string` (aligned with `Include`) to `VectorMatching`. Document the alignment invariant in the struct comment.
+3. **Printer** ([`promql/parser/printer.go:148-189`](https://github.com/prometheus/prometheus/blob/main/promql/parser/printer.go)). Emit `lhs == rhs` for differing `on()` items, `dst <- src` for differing `group_left` items, `src -> dst` for differing `group_right` items; bare label otherwise. Round-trip property tests against the existing PromQL test suite.
+4. **Evaluator** ([`promql/engine.go`](https://github.com/prometheus/prometheus/blob/main/promql/engine.go)). Per-side `sigf` in `rangeEval`. Conditional rename copy in `resultMetric`. Add unit + table-driven tests in `promql/promqltest/testdata/` covering: simple `on (a == b)`, multi-label match with mixed bare and predicate items, `group_left` rename, `group_right` rename, multiple renames, `dst` colliding with existing LHS label, `dst` equal to `__name__` (must error), renaming with quoted UTF-8 label names, interaction with `bool`, interaction with `fill` / `fill_left` / `fill_right`.
+5. **Web UI grammar** ([`web/ui/module/lezer-promql/src/promql.grammar`](https://github.com/prometheus/prometheus/blob/main/web/ui/module/lezer-promql/src/promql.grammar)). Recognise `==` inside `on(...)`, `<-` inside `group_left(...)`, and `->` inside `group_right(...)`. Update `web/ui/module/codemirror-promql` autocompletion and linting (the linter should hint when the wrong operator is used in the wrong scope).
 6. **Documentation.** Update [Operators / Vector matching](https://prometheus.io/docs/prometheus/latest/querying/operators/#vector-matching). Cross-link from [`label_replace`](https://prometheus.io/docs/prometheus/latest/querying/functions/#label_replace) pointing users to the new syntax when their use of `label_replace` is a pure rename.
 7. **Release notes / migration.** Pure addition, no migration needed. Mention in the changelog under `[FEATURE]`.
 
@@ -251,10 +276,10 @@ Modulo two intentional differences, both improvements:
 ### Risks
 
 * **Conceptual overload of `==`.** `==` is already PromQL's numeric-equality operator (`metric == 5`). Inside `on(...)`, it now also means "label-name match condition between LHS and RHS series". Scoping by position (only legal inside `on(...)`'s list of comma-separated items) disambiguates for the parser, but readers must accept a second sense. We argue the overload is mild because in both cases `==` means "things compared for equality"; the only difference is what's being compared (label values vs. expression values). C, Java and most C-derived languages do the same: `==` in an `if` condition and `==` in a query expression are both "equality".
-* **Conceptual overload of `=`.** `=` is already PromQL's label-matcher operator (`{job="prom"}`). Inside `group_left(...)`, it now means "destination = source label". The two senses share the assignment-style mental model (binding a name to a value or to another name); both feel natural to programmers.
-* **Downstream parsers and dashboard tooling.** Third-party PromQL parsers exist (Thanos query planner, Mimir query frontends, prom-client libraries). Each must accept the new shape in `on(...)`/`group_left(...)`/`group_right(...)`. The change is purely additive; old parsers reject queries that use the new operators but continue to work for all other queries.
+* **Arrow tokens new to PromQL.** `<-` and `->` are not used elsewhere in the language. Two-character operators next to the existing `<=`/`>=`/`</`/`>/` are a small, local lexer addition. Risk is small but real: clients that did not previously expect to see `<` followed by `-` inside a parenthesised list need to update.
+* **Downstream parsers and dashboard tooling.** Third-party PromQL parsers exist (Thanos query planner, Mimir query frontends, prom-client libraries). Each must accept the new operators in `on(...)`/`group_left(...)`/`group_right(...)`. The change is purely additive; old parsers reject queries that use the new operators but continue to work for all other queries.
 * **Position-based direction in `on(LHS == RHS)`.** The rule "left of the binary operator is LHS, right is RHS" is the same convention every PromQL user already applies. The remaining risk is a user who writes `on(exported_pod == pod)` (RHS-first) by mistake. The linter can flag cases where both names exist as labels on the *same* matrix involved in the binop.
-* **Confusion in `group_left(dst = src)` vs `group_right(dst = src)`.** In both modifiers, `dst` is the result name and `src` is the source on the "one" side. The "one" side switches between `group_left` (RHS) and `group_right` (LHS), but the *position* of `dst`/`src` in the binding does not. Documentation and the linter should reinforce this.
+* **Arrow direction.** The arrowhead always points to the destination — left for `group_left`, right for `group_right`. Users who internalise "arrow points the way data flows" get it correct on first read. The risk is the user who reads `<-` as "leftward becomes" generically; documentation and the linter should reinforce the "head points to destination" mnemonic.
 
 ## Alternatives
 
@@ -398,11 +423,7 @@ We considered allowing `ignoring(a == b)` to mean "ignore `a` on the LHS and `b`
 * `ignoring` removes labels from the match key; the names of removed labels don't propagate to the result, so the per-side naming has no observable effect.
 * The semantics are confusing: `ignoring(a == b)` reads as "match `a` against `b` and then ignore" — meaningless. Reject statically.
 
-### 8. Pre-built "info-style" or schema metadata
-
-[PROM-37](https://github.com/prometheus/proposals/blob/main/proposals/0037-native-support-for-info-metrics-metadata.md) and the `info()` function address a closely related problem by attaching label-set metadata to info-type series and producing a one-call join. That work is complementary: it solves the case where the join *direction* and *identifying label set* are intrinsic to the data. This proposal solves the case where the join is **ad-hoc** and the schema is not known to Prometheus. Both should coexist; users who can write `info(...)` should prefer it.
-
-### 9. Do nothing, recommend recording rules
+### 8. Do nothing, recommend recording rules
 
 Pre-materialising the renamed RHS as a recording rule sidesteps the problem at ingest time. It works but:
 
